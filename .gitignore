@@ -1,0 +1,19 @@
+# Python bytecode — not needed, regenerated automatically
+backend/__pycache__/
+backend/*.pyc
+
+# Internal Claude editor config
+.claude/
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# Next.js SWC native binaries — exceed GitHub's 100 MB limit.
+# These stay on the source machine. Transfer them manually to the offline target:
+#   scp -r frontend/node_modules/@next/swc-linux-x64-gnu user@target:kit_explorer/frontend/node_modules/@next/
+frontend/node_modules/@next/swc-linux-x64-gnu/*.node
+frontend/node_modules/@next/swc-linux-x64-musl/*.node
+
+# Everything else (node_modules, .next, wheels, .env, .db) is intentionally committed
+# so the project can be used offline without any installation step.

@@ -1,0 +1,219 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ─── Design Tokens ─────────────────────────────────────────────────── */
+:root {
+  --color-primary:        #2563EB;
+  --color-primary-hover:  #1d4ed8;
+  --color-accent:         #3B82F6;
+  --color-sidebar:        #0F172A;
+  --color-sidebar-hover:  #1e293b;
+  --color-sidebar-active: #1d4ed8;
+  --color-bg:             #F1F5F9;
+  --color-surface:        #ffffff;
+  --color-border:         #e2e8f0;
+  --color-text:           #374151;
+  --color-muted:          #9ca3af;
+
+  --shadow-sm:  0 1px 3px 0 rgb(0 0 0 / 0.07), 0 1px 2px -1px rgb(0 0 0 / 0.07);
+  --shadow-md:  0 4px 6px -1px rgb(0 0 0 / 0.08), 0 2px 4px -2px rgb(0 0 0 / 0.08);
+  --shadow-lg:  0 10px 15px -3px rgb(0 0 0 / 0.08), 0 4px 6px -4px rgb(0 0 0 / 0.05);
+  --shadow-xl:  0 20px 25px -5px rgb(0 0 0 / 0.08), 0 8px 10px -6px rgb(0 0 0 / 0.04);
+
+  --radius-sm:  0.375rem;  /* rounded */
+  --radius-md:  0.5rem;    /* rounded-lg */
+  --radius-lg:  0.75rem;   /* rounded-xl */
+  --radius-full: 9999px;
+
+  --transition: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* ─── Base ──────────────────────────────────────────────────────────── */
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
+}
+
+/* ─── Focus Ring ────────────────────────────────────────────────────── */
+:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+/* ─── Utility Classes ───────────────────────────────────────────────── */
+@layer components {
+
+  /* Buttons */
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2
+           bg-blue-600 hover:bg-blue-700 active:bg-blue-800
+           text-white font-medium text-sm
+           px-5 py-2.5 rounded-lg
+           shadow-sm hover:shadow-md
+           transition-all duration-150
+           disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none
+           focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2
+           bg-white hover:bg-gray-50 active:bg-gray-100
+           text-blue-600 font-medium text-sm
+           border border-blue-600
+           px-5 py-2.5 rounded-lg
+           shadow-sm
+           transition-all duration-150
+           disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none
+           focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-2
+           bg-transparent hover:bg-gray-100 active:bg-gray-200
+           text-gray-600 hover:text-gray-800 font-medium text-sm
+           border border-gray-300
+           px-5 py-2.5 rounded-lg
+           transition-all duration-150
+           disabled:opacity-50 disabled:cursor-not-allowed disabled:pointer-events-none
+           focus-visible:ring-2 focus-visible:ring-gray-400 focus-visible:ring-offset-2;
+  }
+
+  /* Input */
+  .input-field {
+    @apply w-full
+           bg-white border border-gray-300
+           text-gray-800 text-sm placeholder-gray-400
+           rounded-lg px-3.5 py-2.5
+           shadow-sm
+           transition-all duration-150
+           focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20;
+  }
+
+  /* Select */
+  .select-field {
+    @apply w-full
+           bg-white border border-gray-300
+           text-gray-800 text-sm
+           rounded-lg px-3.5 py-2.5
+           shadow-sm
+           transition-all duration-150
+           focus:outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20
+           cursor-pointer;
+  }
+
+  /* Card */
+  .card {
+    @apply bg-white rounded-xl border border-gray-200 shadow-sm;
+  }
+
+  .card-hover {
+    @apply hover:shadow-md hover:-translate-y-px transition-all duration-150;
+  }
+
+  /* Section header inside cards */
+  .section-label {
+    @apply text-xs font-semibold text-gray-400 uppercase tracking-widest;
+  }
+
+  /* ── Badge / Pill ── */
+  .flow-badge {
+    @apply inline-flex items-center justify-center
+           px-3.5 py-1.5
+           rounded-full text-xs font-semibold
+           cursor-pointer select-none
+           border
+           transition-all duration-150
+           focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500;
+  }
+
+  .flow-badge-selected {
+    @apply bg-blue-600 border-blue-600 text-white shadow-sm hover:bg-blue-700 hover:shadow-md;
+  }
+
+  .flow-badge-unselected {
+    @apply bg-gray-50 border-gray-200 text-gray-600 hover:border-blue-300 hover:text-blue-600 hover:bg-blue-50 hover:-translate-y-px hover:shadow-sm;
+  }
+
+  /* ── Kit type card ── */
+  .kit-card {
+    @apply bg-white border border-gray-200 rounded-xl p-4
+           cursor-pointer
+           shadow-sm hover:shadow-md hover:-translate-y-0.5
+           transition-all duration-150
+           relative
+           min-w-52;
+  }
+
+  .kit-card-selected {
+    @apply border-blue-400 bg-blue-50 shadow-md;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    background-color: var(--color-sidebar);
+    min-height: 100vh;
+  }
+
+  /* Quick-action buttons inside the AI panel */
+  .qa-btn {
+    @apply text-[10px] font-semibold px-2.5 py-1 rounded border transition-all cursor-pointer;
+  }
+  .qa-btn-green {
+    @apply bg-emerald-500/10 border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/20 hover:text-emerald-300;
+  }
+  .qa-btn-red {
+    @apply bg-red-500/10 border-red-500/30 text-red-400 hover:bg-red-500/20 hover:text-red-300;
+  }
+  .qa-btn-blue {
+    @apply bg-blue-500/10 border-blue-500/30 text-blue-400 hover:bg-blue-500/20 hover:text-blue-300;
+  }
+}
+
+/* ─── Spinner ───────────────────────────────────────────────────────── */
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.spinner {
+  display: inline-block;
+  width: 0.875rem;
+  height: 0.875rem;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.6s linear infinite;
+}
+
+/* ─── Number input spinners ─────────────────────────────────────────── */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  opacity: 1;
+  height: 1.5rem;
+}
+
+/* ─── Scrollbar (thin, subtle) ──────────────────────────────────────── */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}

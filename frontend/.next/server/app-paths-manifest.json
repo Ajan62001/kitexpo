@@ -1,0 +1,9 @@
+{
+  "/login/page": "app/login/page.js",
+  "/explorer/lsf/page": "app/explorer/lsf/page.js",
+  "/explorer/projects/page": "app/explorer/projects/page.js",
+  "/explorer/run/page": "app/explorer/run/page.js",
+  "/explorer/monitor/page": "app/explorer/monitor/page.js",
+  "/explorer/kit/page": "app/explorer/kit/page.js",
+  "/explorer/project/page": "app/explorer/project/page.js"
+}
