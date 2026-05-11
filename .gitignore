@@ -1,6 +1,6 @@
 # Python bytecode — not needed, regenerated automatically
-backend/__pycache__/
-backend/*.pyc
+backend/**/__pycache__/
+backend/**/*.pyc
 
 # Internal Claude editor config
 .claude/
@@ -15,5 +15,12 @@ Thumbs.db
 frontend/node_modules/@next/swc-linux-x64-gnu/*.node
 frontend/node_modules/@next/swc-linux-x64-musl/*.node
 
-# Everything else (node_modules, .next, wheels, .env, .db) is intentionally committed
+# Local-only test fixtures — sample .lib files etc. used during development.
+test_data/
+
+# Local SQLite — contains user accounts, project rows, run history; should not be
+# pushed. (Initial bundle was committed; we now untrack it via `git rm --cached`.)
+backend/kit_explorer.db
+
+# Everything else (node_modules, .next, wheels, .env) is intentionally committed
 # so the project can be used offline without any installation step.

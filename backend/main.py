@@ -14,9 +14,9 @@ import anthropic
 import httpx
 import jwt
 import asyncio
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
@@ -185,6 +185,19 @@ class KitChatRequest(BaseModel):
     model: Optional[str] = None
 
 
+class FileChatContext(BaseModel):
+    file_path: Optional[str] = None
+    file_name: Optional[str] = None
+    content: Optional[str] = None    # text content already loaded by frontend
+    is_partial: bool = False          # true when only a tail/chunk is loaded
+
+
+class FileChatRequest(BaseModel):
+    messages: List[ChatMessage]
+    context: FileChatContext
+    model: Optional[str] = None
+
+
 # ---------- Auth helpers ----------
 
 def hash_password(password: str) -> str:
@@ -261,6 +274,13 @@ def login(req: LoginRequest):
 @app.get("/api/auth/me")
 def me(current_user=Depends(get_current_user)):
     return current_user
+
+
+# ---------- Agent module ----------
+# Imported here (after get_current_user is defined) so the agent's auth
+# dependency can resolve immediately at decoration time.
+from agent.routes import router as agent_router
+app.include_router(agent_router)
 
 
 # ---------- Kit helpers ----------
@@ -696,6 +716,837 @@ def delete_run(run_id: int, current_user=Depends(get_current_user)):
         conn.close()
         raise HTTPException(status_code=404, detail="Run not found")
     conn.commit()
+
+
+# ---------- Directory browser ----------
+
+TEXT_PREVIEW_LIMIT = 512 * 1024  # 512 KB
+
+
+@app.get("/api/browse")
+def browse_directory(path: str, current_user=Depends(get_current_user)):
+    target = Path(path)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Path does not exist")
+    if not target.is_dir():
+        raise HTTPException(status_code=400, detail="Path is not a directory")
+    items = []
+    try:
+        entries = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name.lower()))
+        for entry in entries:
+            if entry.name.startswith('.'):
+                continue
+            if entry.is_dir():
+                try:
+                    has_children = any(True for _ in entry.iterdir())
+                except PermissionError:
+                    has_children = False
+                items.append({"name": entry.name, "type": "dir", "path": str(entry), "has_children": has_children})
+            elif entry.is_file():
+                stat = entry.stat()
+                items.append({
+                    "name": entry.name,
+                    "type": "file",
+                    "path": str(entry),
+                    "ext": entry.suffix.lower(),
+                    "size": stat.st_size,
+                })
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Permission denied reading directory")
+    return {"path": str(target), "items": items}
+
+
+@app.get("/api/browse/view")
+def browse_view_file(path: str, current_user=Depends(get_current_user)):
+    """Serve a file directly — used for HTML (srcdoc) and raw downloads."""
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    ext = target.suffix.lower()
+    media_type = "text/html" if ext in {".html", ".htm"} else "text/plain"
+    return FileResponse(str(target), media_type=media_type)
+
+
+CHUNK_LINES = 500
+TAIL_READ_BYTES = 2 * 1024 * 1024   # 2 MB scan window for tail
+FWD_READ_BYTES  = 1 * 1024 * 1024   # 1 MB scan window for forward reads
+DIFF_MAX_LINES  = 10_000
+
+
+@app.get("/api/browse/chunk")
+def browse_chunk(
+    path: str,
+    offset: int = -1,          # -1 = tail mode; >=0 = byte offset
+    n: int = Query(default=CHUNK_LINES, le=2000),
+    current_user=Depends(get_current_user),
+):
+    """
+    Return up to n lines of a file as JSON.
+    offset=-1  → tail (last n lines)
+    offset>=0  → forward read from that byte position
+    """
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    size = target.stat().st_size
+
+    with open(target, "rb") as fh:
+        if offset < 0:
+            # ── Tail mode ─────────────────────────────────────────────
+            read_from = max(0, size - TAIL_READ_BYTES)
+            fh.seek(read_from)
+            raw = fh.read()
+            all_lines = raw.decode("utf-8", errors="replace").split("\n")
+            if read_from > 0 and len(all_lines) > 1:
+                all_lines = all_lines[1:]          # drop likely-partial first line
+            if all_lines and all_lines[-1] == "":
+                all_lines = all_lines[:-1]         # strip trailing empty from final \n
+            result_lines = all_lines[-n:]
+            has_more_before = read_from > 0 or len(all_lines) > n
+            # Approximate byte offset of first returned line
+            approx_start = max(0, size - len(("\n".join(result_lines) + "\n").encode()))
+            return {
+                "lines": result_lines,
+                "byte_offset": approx_start,
+                "next_offset": size,
+                "total_size": size,
+                "eof": True,
+                "has_more_before": has_more_before,
+            }
+        else:
+            # ── Forward read ───────────────────────────────────────────
+            fh.seek(offset)
+            raw = fh.read(FWD_READ_BYTES)
+            at_eof = (offset + len(raw)) >= size
+            text = raw.decode("utf-8", errors="replace")
+            all_lines = text.split("\n")
+            if not at_eof and len(all_lines) > 1:
+                all_lines = all_lines[:-1]         # drop potentially partial last line
+            result_lines = all_lines[:n]
+            consumed = ("\n".join(result_lines) + "\n").encode("utf-8")
+            next_offset = min(offset + len(consumed), size)
+            return {
+                "lines": result_lines,
+                "byte_offset": offset,
+                "next_offset": next_offset,
+                "total_size": size,
+                "eof": at_eof and len(result_lines) >= len(all_lines),
+                "has_more_before": offset > 0,
+            }
+
+
+SEARCH_TEXT_EXTS = {
+    ".txt", ".log", ".rpt", ".out", ".csv", ".sh", ".py", ".tcl",
+    ".v", ".sv", ".sdc", ".lef", ".json", ".yaml", ".yml", ".xml",
+    ".cfg", ".ini", ".env", ".md", ".html", ".htm",
+}
+SEARCH_MAX_FILE_SIZE = 5 * 1024 * 1024   # skip files > 5 MB
+SEARCH_MAX_RESULTS   = 200
+SEARCH_MAX_PER_FILE  = 10                 # content matches per file
+
+
+@app.get("/api/browse/search")
+def browse_search(
+    path: str,
+    query: str,
+    current_user=Depends(get_current_user),
+):
+    import re as _re
+
+    root = Path(path)
+    if not root.exists():
+        raise HTTPException(status_code=404, detail=f"Path not found: {path}")
+    if not query:
+        raise HTTPException(status_code=400, detail="query is required")
+
+    try:
+        pattern = _re.compile(_re.escape(query), _re.IGNORECASE)
+    except _re.error:
+        raise HTTPException(status_code=400, detail="Invalid query")
+
+    results: list[dict] = []
+    truncated = False
+
+    def walk(p: Path, depth: int = 0) -> None:
+        nonlocal truncated
+        if truncated:
+            return
+        try:
+            entries = sorted(p.iterdir(), key=lambda e: (e.is_file(), e.name.lower()))
+        except PermissionError:
+            return
+        for item in entries:
+            if truncated:
+                return
+            if item.is_dir():
+                if depth < 12:
+                    walk(item, depth + 1)
+            elif item.is_file():
+                name_match = bool(pattern.search(item.name))
+                content_matches: list[dict] = []
+                if item.suffix.lower() in SEARCH_TEXT_EXTS:
+                    try:
+                        if item.stat().st_size <= SEARCH_MAX_FILE_SIZE:
+                            with open(item, "r", errors="replace") as fh:
+                                for line_num, line in enumerate(fh, 1):
+                                    if pattern.search(line):
+                                        content_matches.append({
+                                            "line_num": line_num,
+                                            "line": line.rstrip("\n")[:300],
+                                        })
+                                        if len(content_matches) >= SEARCH_MAX_PER_FILE:
+                                            break
+                    except Exception:
+                        pass
+                if name_match or content_matches:
+                    results.append({
+                        "path": str(item),
+                        "name": item.name,
+                        "name_match": name_match,
+                        "matches": content_matches,
+                    })
+                    if len(results) >= SEARCH_MAX_RESULTS:
+                        truncated = True
+                        return
+
+    walk(root)
+    return {"results": results, "query": query, "truncated": truncated}
+
+
+class GrepRequest(BaseModel):
+    path: str
+    pattern: str
+    is_regex: bool = False
+    max_results: int = 500
+    context_lines: int = 0
+    max_scan_mb: int = 200   # 0 = no limit (scan entire file)
+
+
+@app.post("/api/browse/grep")
+def browse_grep(req: GrepRequest, current_user=Depends(get_current_user)):
+    """Grep a single file for a pattern. Efficient on large files via line iteration."""
+    import re as _re
+    from collections import deque
+
+    target = Path(req.path)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    try:
+        flags = _re.IGNORECASE
+        rx = _re.compile(req.pattern if req.is_regex else _re.escape(req.pattern), flags)
+    except _re.error as e:
+        raise HTTPException(status_code=400, detail=f"Invalid pattern: {e}")
+
+    max_scan_bytes = req.max_scan_mb * 1024 * 1024 if req.max_scan_mb > 0 else float("inf")
+    ctx = req.context_lines
+    before_buf: deque[str] = deque(maxlen=max(ctx, 0))
+    pending: list[dict] = []   # matches still collecting context_after lines
+    matches: list[dict] = []
+    bytes_scanned = 0
+    line_num = 0
+    truncated = False
+    truncate_reason = ""
+
+    try:
+        with open(target, "r", errors="replace") as fh:
+            for raw_line in fh:
+                bytes_scanned += len(raw_line)
+                line_num += 1
+                line = raw_line.rstrip("\n")[:800]
+
+                # Feed context_after to pending matches
+                for m in pending:
+                    m["context_after"].append(line)
+                pending = [m for m in pending if len(m["context_after"]) < ctx]
+
+                if rx.search(line):
+                    m: dict = {
+                        "line_num": line_num,
+                        "line": line,
+                        "context_before": list(before_buf),
+                        "context_after": [],
+                    }
+                    matches.append(m)
+                    if ctx > 0:
+                        pending.append(m)
+                    if len(matches) >= req.max_results:
+                        truncated = True
+                        truncate_reason = "max_results"
+                        break
+
+                before_buf.append(line)
+
+                if bytes_scanned >= max_scan_bytes:
+                    truncated = True
+                    truncate_reason = "size_limit"
+                    break
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    return {
+        "matches": matches,
+        "truncated": truncated,
+        "truncate_reason": truncate_reason,
+        "bytes_scanned": bytes_scanned,
+        "lines_scanned": line_num,
+        "file_size": target.stat().st_size,
+        "pattern": req.pattern,
+    }
+
+
+@app.get("/api/browse/stat")
+def browse_stat(path: str, current_user=Depends(get_current_user)):
+    """Return file statistics. Uses wc -l for fast line counting on large files."""
+    import subprocess
+
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    stat = target.stat()
+    line_count = None
+    try:
+        r = subprocess.run(["wc", "-l", str(target)], capture_output=True, text=True, timeout=120)
+        if r.returncode == 0:
+            line_count = int(r.stdout.strip().split()[0])
+    except Exception:
+        pass
+
+    return {
+        "path": str(target),
+        "name": target.name,
+        "suffix": target.suffix.lower(),
+        "size": stat.st_size,
+        "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds"),
+        "line_count": line_count,
+    }
+
+
+# ─── Liberty file viewer ──────────────────────────────────────────────────────
+import io as _io
+import threading as _threading
+
+# In-memory byte-offset index cache.
+# Key: (resolved_path_str, mtime_float)
+# Value: {'ordered': [name, ...], 'offsets': {name: (line_num, byte_offset)}}
+_lib_idx: dict = {}
+_lib_idx_lock = _threading.Lock()
+_lib_idx_building: set = set()  # paths currently being indexed in background
+
+
+def _lib_index_key(target: Path):
+    return (str(target.resolve()), target.stat().st_mtime)
+
+
+def _build_lib_index_bg(path_str: str, mtime: float) -> None:
+    """Background thread: scan the whole .lib and record cell name → byte offset."""
+    import re as _re
+    cell_re = _re.compile(rb'^\s*cell\s*\(\s*"?([^")]+)"?\s*\)')
+    ordered: list = []
+    offsets: dict = {}
+    try:
+        with open(path_str, 'rb') as f:
+            byte_off = 0
+            line_num = 0
+            for raw in f:
+                line_num += 1
+                m = cell_re.match(raw)
+                if m:
+                    name = m.group(1).decode('utf-8', errors='replace').strip()
+                    if name not in offsets:
+                        offsets[name] = (line_num, byte_off)
+                        ordered.append(name)
+                byte_off += len(raw)
+    except Exception:
+        pass
+    with _lib_idx_lock:
+        _lib_idx[(path_str, mtime)] = {'ordered': ordered, 'offsets': offsets}
+        _lib_idx_building.discard(path_str)
+
+
+def _get_lib_index(target: Path) -> dict | None:
+    """Return cached index if ready; otherwise start a background build and return None."""
+    path_str = str(target.resolve())
+    mtime = target.stat().st_mtime
+    key = (path_str, mtime)
+    with _lib_idx_lock:
+        if key in _lib_idx:
+            return _lib_idx[key]
+        # Evict stale entries for this path
+        stale = [k for k in list(_lib_idx) if k[0] == path_str]
+        for k in stale:
+            del _lib_idx[k]
+        if path_str not in _lib_idx_building:
+            _lib_idx_building.add(path_str)
+            t = _threading.Thread(target=_build_lib_index_bg, args=(path_str, mtime), daemon=True)
+            t.start()
+    return None
+
+
+def _lib_extract_block(fh, opening_line: str) -> str:
+    """Read from fh until brace depth returns to 0. Returns the full block text."""
+    depth = opening_line.count('{') - opening_line.count('}')
+    lines = [opening_line]
+    if depth <= 0:
+        return ''.join(lines)
+    for raw in fh:
+        lines.append(raw)
+        depth += raw.count('{') - raw.count('}')
+        if depth <= 0:
+            break
+    return ''.join(lines)
+
+
+# Groups whose index_*/values attrs are parsed into a structured 'table' field.
+# Includes NLDM (2D), LVF/OCV sigma (3D), and CCS (vectors + dc_current).
+# This set is a *hint* — any group with index_* + values attrs is also treated
+# as a table at runtime (see _looks_like_table) so unknown variants work too.
+_LIB_TABLE_GROUPS = frozenset({
+    # NLDM
+    'cell_rise', 'cell_fall', 'rise_transition', 'fall_transition',
+    'rise_constraint', 'fall_constraint', 'rise_power', 'fall_power',
+    'retaining_rise', 'retaining_fall', 'retain_rise_slew', 'retain_fall_slew',
+    # LVF / OCV sigma
+    'ocv_sigma_cell_rise', 'ocv_sigma_cell_fall',
+    'ocv_sigma_rise_transition', 'ocv_sigma_fall_transition',
+    'ocv_sigma_rise_constraint', 'ocv_sigma_fall_constraint',
+    'ocv_sigma_retain_rise_slew', 'ocv_sigma_retain_fall_slew',
+    'ocv_mean_shift_cell_rise', 'ocv_mean_shift_cell_fall',
+    'ocv_mean_shift_rise_transition', 'ocv_mean_shift_fall_transition',
+    'ocv_mean_shift_rise_constraint', 'ocv_mean_shift_fall_constraint',
+    'ocv_skewness_cell_rise', 'ocv_skewness_cell_fall',
+    # CCS noise — voltage/current under aggressor injection
+    'dc_current',
+    'output_voltage_rise', 'output_voltage_fall',
+    'propagated_noise_low', 'propagated_noise_high',
+    'propagated_noise_height_above_low', 'propagated_noise_height_below_high',
+    'propagated_noise_peak_time_ratio_above_low',
+    'propagated_noise_peak_time_ratio_below_high',
+    'propagated_noise_width_above_low', 'propagated_noise_width_below_high',
+    'noise_immunity_low', 'noise_immunity_high',
+    'noise_immunity_above_low', 'noise_immunity_below_high',
+    # CCS timing / power vectors — each `vector(template)` is a 1D waveform
+    # over time at a single slew × cap operating point.
+    'vector',
+})
+
+
+def _looks_like_table(group) -> bool:
+    """Runtime detector: True iff the group has values + any index_* attr.
+
+    Catches CCS / variant table groups whose names aren't in _LIB_TABLE_GROUPS
+    (e.g. `output_current_rise` containers, custom flow tables) so we never
+    silently drop the numbers.
+    """
+    has_values = False
+    has_index = False
+    for a in group.attributes:
+        if a.name == 'values':
+            has_values = True
+        elif a.name in ('index_1', 'index_2', 'index_3', 'index_4'):
+            has_index = True
+        if has_values and has_index:
+            return True
+    return False
+
+
+def _clean_attr_value(value) -> str:
+    """Convert a liberty-parser attribute value to a clean string.
+
+    - Lists (complex attributes like `mode(arg1, arg2)`) become "(arg1, arg2)"
+      so structure is preserved instead of being collapsed into space-joined
+      tokens.
+    - Surrounding quotes are stripped from scalar values.
+    """
+    if isinstance(value, list):
+        inner = ', '.join(_clean_attr_value(v) for v in value)
+        return f'({inner})'
+    s = str(value).strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1]
+    return s
+
+
+def _unquote(v) -> str:
+    """Strip surrounding quotes from a liberty-parser EscapedString or plain string."""
+    s = str(v).strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1]
+    return s
+
+
+def _parse_liberty_table(group) -> dict | None:
+    """Extract {index_1, index_2, [index_3], values | slices} from a liberty Group.
+
+    Handles three shapes:
+
+    1. 2D NLDM:           values is one block of M rows × N cols.
+       → {index_1, index_2, values}
+
+    2. 3D LVF / OCV sigma with one wide values block:
+       index_3 dim ⇒ rows = len(index_1) × len(index_3) — backend slices it.
+       → {index_1, index_2, index_3, slices: [M×N matrix per index_3 entry]}
+
+    3. 3D LVF with **multiple values() attributes** (one per index_3 slice):
+       → {index_1, index_2, index_3, slices: [...]}
+
+    The dict-comprehension `attrs = {a.name: a.value for a in group.attributes}`
+    used previously dropped duplicate `values` entries (case 3), which is why
+    LVF tables looked empty.
+    """
+
+    def to_floats(v) -> list:
+        result: list = []
+        items = v if isinstance(v, list) else [v]
+        for item in items:
+            for x in _unquote(item).split(','):
+                x = x.strip()
+                if x:
+                    try:
+                        result.append(float(x))
+                    except ValueError:
+                        pass
+        return result
+
+    def parse_values_block(v) -> list:
+        """Turn one values(...) attribute into a list of float rows."""
+        rows: list = []
+        items = v if isinstance(v, list) else [v]
+        for item in items:
+            row: list = []
+            for x in _unquote(item).split(','):
+                x = x.strip()
+                if x and _is_float(x):
+                    row.append(float(x))
+            if row:
+                rows.append(row)
+        return rows
+
+    # Walk attributes once; preserve order and duplicates.
+    idx1: list = []
+    idx2: list = []
+    idx3: list = []
+    values_blocks: list = []
+    ref_time = None
+    for a in group.attributes:
+        if a.name == 'index_1' and not idx1:
+            idx1 = to_floats(a.value)
+        elif a.name == 'index_2' and not idx2:
+            idx2 = to_floats(a.value)
+        elif a.name == 'index_3' and not idx3:
+            idx3 = to_floats(a.value)
+        elif a.name == 'values':
+            block = parse_values_block(a.value)
+            if block:
+                values_blocks.append(block)
+        elif a.name == 'reference_time' and ref_time is None:
+            try:
+                ref_time = float(_unquote(a.value))
+            except Exception:
+                pass
+
+    if not values_blocks:
+        return None
+
+    # ── CCS vector form ───────────────────────────────────────────────
+    # Recognised by single-element index_1 (slew) and index_2 (cap) plus a
+    # multi-element index_3 (time samples). The values block holds the 1-D
+    # current/voltage waveform at that operating point.
+    is_vector_shape = (
+        len(idx1) <= 1 and len(idx2) <= 1 and len(idx3) >= 2
+        and len(values_blocks) == 1
+        and group.group_name in ('vector', 'output_voltage_rise',
+                                 'output_voltage_fall')
+    )
+    if is_vector_shape:
+        flat: list = []
+        for row in values_blocks[0]:
+            flat.extend(row)
+        if len(flat) == len(idx3):
+            # Re-shape as a regular 2D table so existing renderers keep working
+            # (rows = time, single column), AND emit a kind=vector hint with
+            # the operating point so a vector-aware UI can show a waveform.
+            shaped = [[v] for v in flat]
+            result: dict = {
+                'kind': 'vector',
+                'index_1': idx3,        # rows ⇒ time
+                'index_2': [0.0],       # placeholder column index
+                'values':  shaped,
+                'values_1d': flat,
+                'time': idx3,
+                'operating_point': {
+                    'slew': idx1[0] if idx1 else None,
+                    'cap':  idx2[0] if idx2 else None,
+                    'reference_time': ref_time,
+                },
+            }
+            return result
+
+    # ── Case 1: 2D, no index_3 ────────────────────────────────────────
+    if not idx3:
+        rows: list = []
+        for block in values_blocks:
+            rows.extend(block)
+        if not rows:
+            return None
+        return {'index_1': idx1, 'index_2': idx2, 'values': rows}
+
+    # ── Case 2/3: 3D with index_3 (LVF / OCV sigma) ──────────────────
+    n3 = len(idx3) or 1
+    n1 = len(idx1) or (len(values_blocks[0]) if values_blocks else 0)
+
+    if len(values_blocks) >= n3:
+        slices_raw = values_blocks[:n3]
+    elif len(values_blocks) == 1 and n3 > 1:
+        block = values_blocks[0]
+        if n1 > 0 and len(block) >= n1 * n3:
+            slices_raw = [block[k * n1:(k + 1) * n1] for k in range(n3)]
+        else:
+            return {'index_1': idx1, 'index_2': idx2, 'values': block}
+    else:
+        return {'index_1': idx1, 'index_2': idx2, 'values': values_blocks[0]}
+
+    return {
+        'index_1': idx1,
+        'index_2': idx2,
+        'index_3': idx3,
+        'values':  slices_raw[0] if slices_raw else [],
+        'slices':  slices_raw,
+    }
+
+
+def _is_float(s: str) -> bool:
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _group_to_dict(group) -> dict:
+    """Recursively serialize a liberty-parser Group to a JSON-serializable dict.
+
+    Returns:
+      attrs       — Record<string,string>: last-write-wins map for backward compat.
+      attrs_list  — list[{name, value}]: preserves source order AND duplicates so
+                    consumers can render every attribute (e.g. multiple `define`
+                    or `mode` entries on the same group).
+    """
+    is_table = group.group_name in _LIB_TABLE_GROUPS or _looks_like_table(group)
+    table_skip = (
+        {'index_1', 'index_2', 'index_3', 'index_4', 'values', 'reference_time'}
+        if is_table else set()
+    )
+
+    attrs_map: dict = {}
+    attrs_list: list = []
+    for a in group.attributes:
+        if a.name in table_skip:
+            continue
+        v = _clean_attr_value(a.value)
+        attrs_map[a.name] = v
+        attrs_list.append({'name': a.name, 'value': v})
+
+    result: dict = {
+        'group_name': group.group_name,
+        'args': [str(a) for a in group.args],
+        'attrs': attrs_map,
+        'attrs_list': attrs_list,
+        'groups': {},
+    }
+    if is_table:
+        tbl = _parse_liberty_table(group)
+        if tbl:
+            result['table'] = tbl
+
+    groups_dict: dict = {}
+    for sg in group.groups:
+        name = sg.group_name
+        if name not in groups_dict:
+            groups_dict[name] = []
+        groups_dict[name].append(_group_to_dict(sg))
+    result['groups'] = groups_dict
+    return result
+
+
+@app.get("/api/lib/cells")
+def lib_cells(
+    path: str,
+    search: str = '',
+    offset: int = 0,
+    limit: int = 200,
+    current_user=Depends(get_current_user),
+):
+    """Return paginated cell names from a Liberty file, with optional server-side search."""
+    import re as _re
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    limit = max(1, min(limit, 1000))
+    offset = max(0, offset)
+
+    idx = _get_lib_index(target)
+
+    if idx is not None:
+        # ── Fast path: index ready ────────────────────────────────────────────
+        ordered = idx['ordered']
+        offsets = idx['offsets']
+        q = search.strip().lower()
+        matched = [n for n in ordered if q in n.lower()] if q else ordered
+        total = len(matched)
+        page = matched[offset: offset + limit]
+        cells = [{'name': n, 'line_num': offsets[n][0], 'byte_offset': offsets[n][1]} for n in page]
+        return {'cells': cells, 'total': total, 'indexed': True, 'indexing': False,
+                'offset': offset, 'limit': limit}
+
+    # ── Slow path: index not ready yet, partial scan ──────────────────────────
+    path_str = str(target.resolve())
+    with _lib_idx_lock:
+        indexing = path_str in _lib_idx_building
+    cell_re = _re.compile(rb'^\s*cell\s*\(\s*"?([^")]+)"?\s*\)')
+    q = search.strip().lower()
+    all_matched: list = []
+    byte_off = 0
+    with open(target, 'rb') as f:
+        for line_num, raw in enumerate(f, 1):
+            m = cell_re.match(raw)
+            if m:
+                name = m.group(1).decode('utf-8', errors='replace').strip()
+                if not q or q in name.lower():
+                    all_matched.append({'name': name, 'line_num': line_num, 'byte_offset': byte_off})
+            byte_off += len(raw)
+    total = len(all_matched)
+    return {'cells': all_matched[offset: offset + limit], 'total': total,
+            'indexed': False, 'indexing': indexing, 'offset': offset, 'limit': limit}
+
+
+@app.get("/api/lib/index-status")
+def lib_index_status(path: str, current_user=Depends(get_current_user)):
+    """Return whether the Liberty index for this file is ready."""
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    idx = _get_lib_index(target)
+    if idx is not None:
+        return {'indexed': True, 'indexing': False, 'total': len(idx['ordered'])}
+    path_str = str(target.resolve())
+    with _lib_idx_lock:
+        indexing = path_str in _lib_idx_building
+    return {'indexed': False, 'indexing': indexing, 'total': None}
+
+
+@app.get("/api/lib/cell")
+def lib_cell(path: str, name: str, current_user=Depends(get_current_user)):
+    """Extract and parse a single cell block from a Liberty file using liberty-parser."""
+    from liberty.parser import parse_liberty
+    import re as _re
+    target = Path(path)
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    cell_text: str | None = None
+
+    # ── Fast path: use byte-offset index ─────────────────────────────────────
+    idx = _get_lib_index(target)
+    if idx is not None and name in idx['offsets']:
+        _, byte_off = idx['offsets'][name]
+        with open(target, 'rb') as raw_f:
+            raw_f.seek(byte_off)
+            text_f = _io.TextIOWrapper(raw_f, encoding='utf-8', errors='replace')
+            first_line = text_f.readline()
+            cell_text = _lib_extract_block(text_f, first_line)
+
+    # ── Slow path: linear scan ────────────────────────────────────────────────
+    if cell_text is None:
+        cell_re = _re.compile(rf'^\s*cell\s*\(\s*"?{_re.escape(name)}"?\s*\)')
+        with open(target, 'r', errors='replace') as f:
+            for line in f:
+                if cell_re.match(line):
+                    cell_text = _lib_extract_block(f, line)
+                    break
+
+    if cell_text is None:
+        raise HTTPException(status_code=404, detail=f"Cell '{name}' not found")
+
+    try:
+        lib = parse_liberty(f'library(temp_lib) {{ {cell_text} }}')
+        cell_groups = lib.get_groups('cell')
+        if not cell_groups:
+            raise HTTPException(status_code=500, detail='Parser returned no cell')
+        result = _group_to_dict(cell_groups[0])
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f'Parse error: {exc}')
+    result['name'] = name
+    result['raw'] = cell_text[:40_000]
+    return result
+
+
+class DiffRequest(BaseModel):
+    path_a: str
+    path_b: str
+    max_lines: int = DIFF_MAX_LINES
+
+
+@app.post("/api/browse/diff")
+def browse_diff(req: DiffRequest, current_user=Depends(get_current_user)):
+    """Server-side diff using difflib.SequenceMatcher (handles large files)."""
+    import difflib
+
+    def read_lines(p: str) -> tuple[list[str], bool, int]:
+        target = Path(p)
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"File not found: {p}")
+        lines, truncated = [], False
+        size = target.stat().st_size
+        with open(target, "r", errors="replace") as fh:
+            for i, line in enumerate(fh):
+                if i >= req.max_lines:
+                    truncated = True
+                    break
+                lines.append(line.rstrip("\n"))
+        return lines, truncated, size
+
+    lines_a, trunc_a, size_a = read_lines(req.path_a)
+    lines_b, trunc_b, size_b = read_lines(req.path_b)
+
+    matcher = difflib.SequenceMatcher(None, lines_a, lines_b, autojunk=False)
+    hunks: list[dict] = []
+    la, lb = 1, 1
+
+    for op, i1, i2, j1, j2 in matcher.get_opcodes():
+        if op == "equal":
+            for k in range(i2 - i1):
+                hunks.append({"type": "same", "line": lines_a[i1 + k], "lineA": la + k, "lineB": lb + k})
+            la += i2 - i1
+            lb += j2 - j1
+        elif op == "delete":
+            for k in range(i2 - i1):
+                hunks.append({"type": "remove", "line": lines_a[i1 + k], "lineA": la + k})
+            la += i2 - i1
+        elif op == "insert":
+            for k in range(j2 - j1):
+                hunks.append({"type": "add", "line": lines_b[j1 + k], "lineB": lb + k})
+            lb += j2 - j1
+        elif op == "replace":
+            for k in range(i2 - i1):
+                hunks.append({"type": "remove", "line": lines_a[i1 + k], "lineA": la + k})
+            for k in range(j2 - j1):
+                hunks.append({"type": "add", "line": lines_b[j1 + k], "lineB": lb + k})
+            la += i2 - i1
+            lb += j2 - j1
+
+    return {
+        "hunks": hunks,
+        "truncated_a": trunc_a,
+        "truncated_b": trunc_b,
+        "size_a": size_a,
+        "size_b": size_b,
+        "lines_a": len(lines_a),
+        "lines_b": len(lines_b),
+    }
 
 
 # ---------- AI assistant ----------
@@ -1224,6 +2075,115 @@ async def kit_chat(req: KitChatRequest, current_user=Depends(get_current_user)):
         except Exception as e:
             yield f"data: {json.dumps({'error': str(e)})}\n\n"
         yield "data: [DONE]\n\n"
+
+
+FILE_CHAT_CONTENT_LIMIT = 3_000   # chars sent to model — keep well under 8K-token context windows
+
+
+def _ollama_friendly_error(raw: str) -> str:
+    """Turn cryptic Ollama crash messages into user-readable ones."""
+    low = raw.lower()
+    if "no longer running" in low or "runner process" in low:
+        return "The model process crashed — likely out of memory or context too large. Try a smaller file or a larger model."
+    if "context length" in low or "context window" in low:
+        return "File content exceeded the model's context window. Use a smaller file or a model with larger context."
+    return raw
+
+
+@app.post("/api/files/chat")
+async def files_chat(req: FileChatRequest, current_user=Depends(get_current_user)):
+    status = await _ollama_status()
+    if not status["available"]:
+        raise HTTPException(status_code=503, detail="Ollama is not running. Start it with: ollama serve")
+    if not status["models"]:
+        raise HTTPException(status_code=503, detail="No Ollama models installed. Run: ollama pull llama3.2")
+
+    model = req.model or OLLAMA_MODEL
+    if model not in status["models"]:
+        model = status["models"][0]
+
+    ctx = req.context
+
+    # Try to read file from disk if content not supplied by frontend
+    content = ctx.content
+    is_partial = ctx.is_partial
+    if content is None and ctx.file_path:
+        try:
+            p = Path(ctx.file_path)
+            if p.exists() and p.is_file() and p.stat().st_size <= 10 * 1024 * 1024:
+                content = p.read_text(errors="replace")
+            else:
+                content = None
+        except Exception:
+            content = None
+
+    # Truncate to model-friendly size — take the tail (most recent content is most useful for logs)
+    if content and len(content) > FILE_CHAT_CONTENT_LIMIT:
+        content = content[-FILE_CHAT_CONTENT_LIMIT:]
+        # Trim to a clean line boundary
+        newline = content.find('\n')
+        if newline > 0:
+            content = content[newline + 1:]
+        is_partial = True
+
+    # Build system prompt
+    file_label = ctx.file_name or (Path(ctx.file_path).name if ctx.file_path else "the file")
+    if content:
+        partial_note = "\n[Note: only a portion of the file is shown above.]" if is_partial else ""
+        system = (
+            f"You are a file analysis assistant. The user is viewing a file named '{file_label}'.\n"
+            f"Here is the file content:\n\n<file>\n{content}\n</file>{partial_note}\n\n"
+            "Answer questions about this file clearly and concisely. "
+            "Quote specific lines when useful. If the content looks like a log or report, "
+            "highlight errors, warnings, and key results."
+        )
+    else:
+        system = (
+            f"You are a file analysis assistant. The user is asking about '{file_label}'. "
+            "The file content could not be loaded. Answer based on the filename and any context the user provides."
+        )
+
+    ollama_messages = [{"role": "system", "content": system}] + [
+        {"role": m.role, "content": m.content} for m in req.messages
+    ]
+
+    async def generate() -> AsyncGenerator[str, None]:
+        try:
+            async with httpx.AsyncClient(timeout=120) as client:
+                async with client.stream(
+                    "POST",
+                    f"{OLLAMA_HOST}/api/chat",
+                    json={"model": model, "messages": ollama_messages, "stream": True},
+                ) as response:
+                    if response.status_code != 200:
+                        body = await response.aread()
+                        try:
+                            err_msg = json.loads(body).get("error", f"Ollama HTTP {response.status_code}")
+                        except Exception:
+                            err_msg = f"Ollama HTTP {response.status_code}"
+                        yield f"data: {json.dumps({'error': err_msg})}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+                    async for line in response.aiter_lines():
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                            if data.get("error"):
+                                yield f"data: {json.dumps({'error': _ollama_friendly_error(data['error'])})}\n\n"
+                                break
+                            text = data.get("message", {}).get("content", "")
+                            if text:
+                                yield f"data: {json.dumps({'text': text})}\n\n"
+                            if data.get("done"):
+                                break
+                        except json.JSONDecodeError:
+                            pass
+        except Exception as e:
+            yield f"data: {json.dumps({'error': _ollama_friendly_error(str(e))})}\n\n"
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
 
 
 # ---------- Run token & system alive ----------

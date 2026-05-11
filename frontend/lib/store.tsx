@@ -69,6 +69,37 @@ export interface LsfConfig {
   parallel_job_limits: Record<string, number>
 }
 
+export interface FileContext {
+  filePath: string
+  fileName: string
+  content: string | null   // null for binary / HTML
+  isPartial: boolean       // true when only a tail/chunk is loaded
+}
+
+// Per-page view state. Populated by the active page on mount, cleared on
+// unmount. Structure-only (what's selected, not the data underneath) — the
+// agent uses it to ground its replies in the user's current view. Ephemeral;
+// excluded from localStorage persistence.
+export interface ComparePageContext {
+  selectedCell: string | null
+  tab: 'attrs' | 'timing' | 'power' | 'family'
+  timing: { arcKey: string | null; arcLabel: string | null; metric: string }
+  power: {
+    arcKey: string | null
+    arcLabel: string | null
+    metric: string
+    whens: string[] | null
+    combineMode: string
+  }
+  corners: { id: string; label: string; filePath: string }[]
+  viewMode: 'sidebyside' | 'interleaved' | 'heatmap' | 'interpolate'
+  numNotes: number
+}
+
+export interface PageContext {
+  compare?: ComparePageContext
+}
+
 export interface AppState {
   user: User | null
   token: string | null
@@ -87,6 +118,10 @@ export interface AppState {
   projectDetails: ProjectDetails
   pvtListChecker: PvtListChecker
   lsfConfig: LsfConfig
+  // Reports file context — not persisted, set by the Reports page
+  fileContext: FileContext | null
+  // Per-page view state for the agent's grounding. Excluded from persistence.
+  pageContext: PageContext
 }
 
 // ---------- Initial state ----------
@@ -135,6 +170,8 @@ const initialState: AppState = {
   projectDetails: defaultProject,
   pvtListChecker: defaultPvt,
   lsfConfig: defaultLsf,
+  fileContext: null,
+  pageContext: {},
 }
 
 // ---------- Actions ----------
@@ -159,6 +196,10 @@ type Action =
   | { type: 'SET_LSF'; payload: Partial<LsfConfig> }
   | { type: 'SET_LSF_LIMIT'; payload: { flow: string; limit: number } }
   | { type: 'LOAD_STATE'; payload: AppState }
+  | { type: 'SET_FILE_CONTEXT'; payload: FileContext }
+  | { type: 'CLEAR_FILE_CONTEXT' }
+  | { type: 'SET_PAGE_CONTEXT_COMPARE'; payload: ComparePageContext }
+  | { type: 'CLEAR_PAGE_CONTEXT_COMPARE' }
 
 // ---------- Reducer ----------
 
@@ -296,7 +337,26 @@ function reducer(state: AppState, action: Action): AppState {
       }
 
     case 'LOAD_STATE':
-      return action.payload
+      // Merge with initialState so missing array/object fields don't become
+      // undefined (a project created with `data: {}` would otherwise leave
+      // selectedKits/kitGroups/etc unset and break iterators).
+      // pageContext resets — it's ephemeral and the previous project's view
+      // state is no longer meaningful.
+      return { ...initialState, ...action.payload, fileContext: null, pageContext: {} }
+
+    case 'SET_FILE_CONTEXT':
+      return { ...state, fileContext: action.payload }
+
+    case 'CLEAR_FILE_CONTEXT':
+      return { ...state, fileContext: null }
+
+    case 'SET_PAGE_CONTEXT_COMPARE':
+      return { ...state, pageContext: { ...state.pageContext, compare: action.payload } }
+
+    case 'CLEAR_PAGE_CONTEXT_COMPARE': {
+      const { compare: _drop, ...rest } = state.pageContext
+      return { ...state, pageContext: rest }
+    }
 
     default:
       return state
@@ -328,10 +388,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [])
 
-  // Persist state on every change
+  // Persist state on every change. pageContext is ephemeral — pages republish
+  // it on mount, so we strip it from the persisted payload.
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
+      const { pageContext: _drop, ...persistable } = state
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(persistable))
     } catch {
       // ignore
     }

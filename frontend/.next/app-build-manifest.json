@@ -41,15 +41,30 @@
       "static/chunks/main-app.js",
       "static/chunks/app/explorer/lsf/page.js"
     ],
+    "/explorer/run/page": [
+      "static/chunks/webpack.js",
+      "static/chunks/main-app.js",
+      "static/chunks/app/explorer/run/page.js"
+    ],
     "/explorer/monitor/page": [
       "static/chunks/webpack.js",
       "static/chunks/main-app.js",
       "static/chunks/app/explorer/monitor/page.js"
     ],
-    "/explorer/run/page": [
+    "/explorer/reports/page": [
       "static/chunks/webpack.js",
       "static/chunks/main-app.js",
-      "static/chunks/app/explorer/run/page.js"
+      "static/chunks/app/explorer/reports/page.js"
+    ],
+    "/explorer/compare/page": [
+      "static/chunks/webpack.js",
+      "static/chunks/main-app.js",
+      "static/chunks/app/explorer/compare/page.js"
+    ],
+    "/explorer/data/page": [
+      "static/chunks/webpack.js",
+      "static/chunks/main-app.js",
+      "static/chunks/app/explorer/data/page.js"
     ]
   }
 }

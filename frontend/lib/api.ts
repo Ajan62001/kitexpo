@@ -171,6 +171,89 @@ export async function apiOllamaStatus() {
   return handleResponse(res)
 }
 
+// ─── Agent kernel ──────────────────────────────────────────────────────────
+
+export type AgentSSEEvent =
+  | { kind: 'meta';    tier: 'rule' | 'fast' | 'heavy'; model?: string; expected_seconds?: number; reason?: string }
+  | { kind: 'text';    text: string }
+  | { kind: 'actions'; actions: Record<string, unknown>[] }
+  | { kind: 'error';   error: string }
+  | { kind: 'done' }
+
+async function* readAgentSSE(res: Response): AsyncGenerator<AgentSSEEvent> {
+  const reader = res.body!.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue
+      const data = line.slice(6).trim()
+      if (data === '[DONE]') return
+      try {
+        const parsed = JSON.parse(data) as Record<string, unknown>
+        if ('text' in parsed && typeof parsed.text === 'string') {
+          yield { kind: 'text', text: parsed.text }
+        } else if ('meta' in parsed && parsed.meta && typeof parsed.meta === 'object') {
+          const m = parsed.meta as { tier: 'rule' | 'fast' | 'heavy'; model?: string; expected_seconds?: number; reason?: string }
+          yield { kind: 'meta', tier: m.tier, model: m.model, expected_seconds: m.expected_seconds, reason: m.reason }
+        } else if ('actions' in parsed && Array.isArray(parsed.actions)) {
+          yield { kind: 'actions', actions: parsed.actions as Record<string, unknown>[] }
+        } else if ('error' in parsed && typeof parsed.error === 'string') {
+          yield { kind: 'error', error: parsed.error }
+        } else if ('done' in parsed && parsed.done) {
+          yield { kind: 'done' }
+        }
+      } catch (e) {
+        if (!(e instanceof SyntaxError)) throw e
+      }
+    }
+  }
+}
+
+export interface AgentTurnRequest {
+  user_message: string
+  page?: string
+  state: Record<string, unknown>
+  run_id?: number | null
+  history?: { role: string; content: string }[]
+  mode?: 'chat' | 'palette'
+  force_tier?: 'fast' | 'heavy'
+}
+
+export async function* apiAgentTurn(req: AgentTurnRequest): AsyncGenerator<AgentSSEEvent> {
+  const res = await fetch(`${STREAM_BASE}/agent/turn`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(req),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Agent turn failed' }))
+    throw new Error(err.detail)
+  }
+  yield* readAgentSSE(res)
+}
+
+export async function apiAgentSuggest(req: {
+  page: string
+  state: Record<string, unknown>
+  user_message?: string
+  run_id?: number | null
+}): Promise<{ actions: Record<string, unknown>[] }> {
+  const res = await fetch(`${BASE}/agent/suggest`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(req),
+  })
+  if (!res.ok) return { actions: [] }
+  return handleResponse(res)
+}
+
+
 export async function* apiKitChatStream(
   messages: { role: string; content: string }[],
   context: {
@@ -212,6 +295,28 @@ export async function apiExtractKitActions(
   if (!res.ok) return {}
   const data = await res.json().catch(() => ({}))
   return data.actions ?? {}
+}
+
+export async function* apiFilesChatStream(
+  messages: { role: string; content: string }[],
+  context: {
+    file_path?: string
+    file_name?: string
+    content?: string | null
+    is_partial?: boolean
+  },
+  model?: string
+): AsyncGenerator<string> {
+  const res = await fetch(`${STREAM_BASE}/files/chat`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ messages, context, model }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Chat failed' }))
+    throw new Error(err.detail)
+  }
+  yield* readSSE(res)
 }
 
 export async function apiAiStatus() {
@@ -306,5 +411,226 @@ export async function apiSubmitRun(payload: {
 
 export async function apiGetRun(runId: number) {
   const res = await fetch(`${BASE}/runs/${runId}`, { headers: authHeaders() })
+  return handleResponse(res)
+}
+
+export interface DirEntry {
+  name: string
+  type: 'file' | 'dir'
+  path: string
+  ext?: string
+  size?: number
+  has_children?: boolean
+}
+
+export async function apiBrowse(path: string): Promise<{ path: string; items: DirEntry[] }> {
+  const res = await fetch(`${BASE}/browse?path=${encodeURIComponent(path)}`, { headers: authHeaders() })
+  return handleResponse(res)
+}
+
+export function apiBrowseViewUrl(filePath: string): string {
+  return `${BASE}/browse/view?path=${encodeURIComponent(filePath)}`
+}
+
+export async function apiFetchFileText(filePath: string): Promise<string> {
+  const res = await fetch(apiBrowseViewUrl(filePath), { headers: authHeaders() })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Unknown error' }))
+    throw new Error(err.detail || 'Failed to load file')
+  }
+  return res.text()
+}
+
+export interface FileChunk {
+  lines: string[]
+  byte_offset: number
+  next_offset: number
+  total_size: number
+  eof: boolean
+  has_more_before: boolean
+}
+
+export async function apiBrowseChunk(
+  filePath: string,
+  opts?: { offset?: number; n?: number },
+): Promise<FileChunk> {
+  const params = new URLSearchParams({ path: filePath })
+  if (opts?.offset !== undefined) params.set('offset', String(opts.offset))
+  if (opts?.n !== undefined) params.set('n', String(opts.n))
+  const res = await fetch(`${BASE}/browse/chunk?${params}`, { headers: authHeaders() })
+  return handleResponse(res)
+}
+
+export interface SearchResult {
+  path: string
+  name: string
+  name_match: boolean
+  matches: { line_num: number; line: string }[]
+}
+
+export async function apiBrowseSearch(
+  path: string,
+  query: string,
+): Promise<{ results: SearchResult[]; query: string; truncated: boolean }> {
+  const params = new URLSearchParams({ path, query })
+  const res = await fetch(`${BASE}/browse/search?${params}`, { headers: authHeaders() })
+  return handleResponse(res)
+}
+
+export interface GrepMatch {
+  line_num: number
+  line: string
+  context_before: string[]
+  context_after: string[]
+}
+
+export interface GrepResult {
+  matches: GrepMatch[]
+  truncated: boolean
+  truncate_reason: string
+  bytes_scanned: number
+  lines_scanned: number
+  file_size: number
+  pattern: string
+}
+
+export async function apiBrowseGrep(
+  path: string,
+  pattern: string,
+  opts?: { is_regex?: boolean; max_results?: number; context_lines?: number; max_scan_mb?: number },
+): Promise<GrepResult> {
+  const res = await fetch(`${BASE}/browse/grep`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ path, pattern, ...opts }),
+  })
+  return handleResponse(res)
+}
+
+export interface FileStat {
+  path: string
+  name: string
+  suffix: string
+  size: number
+  modified_at: string
+  line_count: number | null
+}
+
+export async function apiBrowseStat(path: string): Promise<FileStat> {
+  const res = await fetch(`${BASE}/browse/stat?path=${encodeURIComponent(path)}`, { headers: authHeaders() })
+  return handleResponse(res)
+}
+
+export interface DiffHunk {
+  type: 'same' | 'add' | 'remove'
+  line: string
+  lineA?: number
+  lineB?: number
+}
+
+export async function apiBrowseDiff(
+  pathA: string,
+  pathB: string,
+  maxLines = 10000,
+): Promise<{
+  hunks: DiffHunk[]
+  truncated_a: boolean
+  truncated_b: boolean
+  size_a: number
+  size_b: number
+  lines_a: number
+  lines_b: number
+}> {
+  const res = await fetch(`${BASE}/browse/diff`, {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ path_a: pathA, path_b: pathB, max_lines: maxLines }),
+  })
+  return handleResponse(res)
+}
+
+// ─── Liberty viewer ───────────────────────────────────────────────────────────
+
+export interface LibCellEntry {
+  name: string
+  line_num: number
+  byte_offset: number
+}
+
+export interface LibCellPage {
+  cells: LibCellEntry[]
+  total: number
+  indexed: boolean
+  indexing: boolean
+  offset: number
+  limit: number
+}
+
+export interface LibTable {
+  index_1: number[]
+  index_2: number[]
+  /**
+   * 2D matrix. For 2D NLDM tables this is the only data.
+   * For 3D LVF / OCV sigma tables this is the first slice (typically the
+   * "early" half) — use `slices` to access every slice.
+   * For CCS vectors this is reshaped as N×1 so heat-grid renderers still work.
+   */
+  values: number[][]
+  /** 3D LVF / OCV sigma — one 2D matrix per index_3 entry. */
+  index_3?: number[]
+  slices?: number[][][]
+  /** CCS vector hint — when set the table is a 1-D waveform over time. */
+  kind?: 'vector'
+  values_1d?: number[]
+  time?: number[]
+  operating_point?: {
+    slew: number | null
+    cap: number | null
+    reference_time: number | null
+  }
+}
+
+export interface LibAttrEntry {
+  name: string
+  value: string
+}
+
+export interface LibGroup {
+  group_name: string
+  args: string[]
+  /** Last-write-wins map for backward compat. Use attrs_list for the full set. */
+  attrs: Record<string, string>
+  /** Source-order list of every attribute, including duplicates. */
+  attrs_list?: LibAttrEntry[]
+  groups: Record<string, LibGroup[]>
+  table?: LibTable
+}
+
+export interface LibCellDetail extends LibGroup {
+  name: string
+  raw: string
+}
+
+export async function apiLibCells(
+  path: string,
+  opts?: { search?: string; offset?: number; limit?: number },
+): Promise<LibCellPage> {
+  const params = new URLSearchParams({ path })
+  if (opts?.search) params.set('search', opts.search)
+  if (opts?.offset !== undefined) params.set('offset', String(opts.offset))
+  if (opts?.limit !== undefined) params.set('limit', String(opts.limit))
+  const res = await fetch(`${BASE}/lib/cells?${params}`, { headers: authHeaders() })
+  return handleResponse(res)
+}
+
+export async function apiLibIndexStatus(
+  path: string,
+): Promise<{ indexed: boolean; indexing: boolean; total: number | null }> {
+  const res = await fetch(`${BASE}/lib/index-status?path=${encodeURIComponent(path)}`, { headers: authHeaders() })
+  return handleResponse(res)
+}
+
+export async function apiLibCell(path: string, name: string): Promise<LibCellDetail> {
+  const res = await fetch(`${BASE}/lib/cell?path=${encodeURIComponent(path)}&name=${encodeURIComponent(name)}`, { headers: authHeaders() })
   return handleResponse(res)
 }

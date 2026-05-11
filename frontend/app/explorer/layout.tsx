@@ -6,6 +6,8 @@ import { useApp } from '@/lib/store'
 import { useEffect, useState } from 'react'
 import SelectedKitsPanel from '@/components/SelectedKitsPanel'
 import AIAssistPanel from '@/components/AIAssistPanel'
+import AgentPalette from '@/components/AgentPalette'
+import { useGlobalShortcut } from '@/lib/agent/useGlobalShortcut'
 
 const AI_OPEN_KEY = 'kit_ai_panel_open'
 
@@ -16,6 +18,7 @@ const PAGE_ORDER = [
   '/explorer/lsf',
   '/explorer/run',
   '/explorer/monitor',
+  '/explorer/reports',
 ]
 
 const navItems = [
@@ -82,6 +85,16 @@ const navItems = [
       </svg>
     ),
   },
+  {
+    label: 'Reports',
+    href: '/explorer/reports',
+    icon: (
+      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+          d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+      </svg>
+    ),
+  },
 ]
 
 export default function ExplorerLayout({ children }: { children: React.ReactNode }) {
@@ -89,6 +102,8 @@ export default function ExplorerLayout({ children }: { children: React.ReactNode
   const pathname = usePathname()
   const router = useRouter()
   const [aiOpen, setAiOpen] = useState(false)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  useGlobalShortcut(() => setPaletteOpen(o => !o))
 
   // Persist AI panel open state across navigation
   useEffect(() => {
@@ -118,10 +133,10 @@ export default function ExplorerLayout({ children }: { children: React.ReactNode
     : '?'
 
   return (
-    <div className="flex min-h-screen" style={{ backgroundColor: '#F1F5F9' }}>
+    <div className="flex h-screen overflow-hidden" style={{ backgroundColor: '#F1F5F9' }}>
 
       {/* ── Sidebar ────────────────────────────────────────────────────── */}
-      <aside className="w-60 flex-shrink-0 flex flex-col" style={{ backgroundColor: '#0F172A', minHeight: '100vh' }}>
+      <aside className="w-60 flex-shrink-0 flex flex-col" style={{ backgroundColor: '#0F172A' }}>
 
         {/* Logo */}
         <div className="px-5 pt-6 pb-5 border-b border-white/5">
@@ -175,6 +190,18 @@ export default function ExplorerLayout({ children }: { children: React.ReactNode
           <div className="pt-2">
             <p className="px-3 pb-2 text-xs font-semibold text-slate-500 uppercase tracking-widest">Tools</p>
             <button
+              onClick={() => setPaletteOpen(true)}
+              className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-slate-400 hover:bg-white/5 hover:text-white transition-all duration-150"
+            >
+              <span className="text-slate-500">
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                </svg>
+              </span>
+              Quick Command
+              <kbd className="ml-auto text-[10px] text-slate-500 bg-white/5 border border-white/10 rounded px-1.5 py-0.5">⌘K</kbd>
+            </button>
+            <button
               onClick={() => setAiOpen(o => !o)}
               className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-150 relative ${
                 aiOpen
@@ -194,6 +221,46 @@ export default function ExplorerLayout({ children }: { children: React.ReactNode
                 <span className="ml-auto w-1.5 h-1.5 rounded-full bg-violet-300" />
               )}
             </button>
+            <Link
+              href="/explorer/data"
+              className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-150 relative ${
+                pathname === '/explorer/data'
+                  ? 'bg-teal-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:bg-white/5 hover:text-white'
+              }`}
+            >
+              {pathname === '/explorer/data' && (
+                <span className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-5 bg-teal-300 rounded-r-full" />
+              )}
+              <span className={pathname === '/explorer/data' ? 'text-white' : 'text-slate-500'}>
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                    d="M4 7v10c0 2 1 3 3 3h10c2 0 3-1 3-3V7c0-2-1-3-3-3H7C5 4 4 5 4 7z" />
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                    d="M9 11h6M9 15h4" />
+                </svg>
+              </span>
+              Data Explorer
+            </Link>
+            <Link
+              href="/explorer/compare"
+              className={`flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all duration-150 relative ${
+                pathname === '/explorer/compare'
+                  ? 'bg-violet-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:bg-white/5 hover:text-white'
+              }`}
+            >
+              {pathname === '/explorer/compare' && (
+                <span className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-5 bg-violet-300 rounded-r-full" />
+              )}
+              <span className={pathname === '/explorer/compare' ? 'text-white' : 'text-slate-500'}>
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                    d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3" />
+                </svg>
+              </span>
+              Lib Compare
+            </Link>
           </div>
         </nav>
 
@@ -283,6 +350,9 @@ export default function ExplorerLayout({ children }: { children: React.ReactNode
           <AIAssistPanel onClose={() => setAiOpen(false)} />
         </div>
       )}
+
+      {/* ── Cmd+K palette (modal) ──────────────────────────────────────── */}
+      <AgentPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   )
 }
